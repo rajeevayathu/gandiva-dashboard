@@ -403,26 +403,160 @@ FETCH_STATS = {'fetched': 0, 'cached': 0, 'empty': 0, 'failed': 0,
 def cache_path(sym):
     return os.path.join(CACHE_DIR, sym.replace('.', '_') + '.pkl')
 
-def _bars_current(df):
-    """Is the newest bar recent enough to treat this cache as usable?
+SESSION_READY_IST = (18, 30)   # Yahoo daily close and NSE bhavcopy are out by then
 
-    The mtime TTL alone is not enough: a file rewritten today can still hold
-    last week's bars, and then the TTL keeps trusting it for another 23 hours.
-    That is how the universe sat on Friday's closes for days.
 
-    Three calendar days is the right window: a Friday bar is still the newest
-    completed session on Monday (3 days), but by Tuesday Monday's bar should
-    exist, so it is refetched. Four days would leave Friday data in place
-    through Tuesday — precisely the gap that caused this.
+def _last_session():
+    """(date, cutoff) of the newest NSE session whose daily bar should exist.
+
+    cutoff is the UTC epoch at which that session's data counts as published.
+    Weekends are skipped; exchange holidays are not known here — see
+    _bars_current for how they are tolerated.
     """
     # NB: this module does `from datetime import datetime`, so `datetime` is
     # the class — datetime.date.today() does not exist here.
+    from datetime import timezone as _tz, timedelta as _td
+    ist = _tz(_td(hours=5, minutes=30))
+    now = datetime.now(ist)
+    d   = now.date()
+    if (now.hour, now.minute) < SESSION_READY_IST:
+        d -= _td(days=1)
+    while d.weekday() >= 5:
+        d -= _td(days=1)
+    cutoff = datetime(d.year, d.month, d.day, *SESSION_READY_IST, tzinfo=ist).timestamp()
+    return d, cutoff
+
+
+def _bars_current(df, cp=None):
+    """Does the cache hold the newest completed session's bar?
+
+    The mtime TTL alone is not enough: a file rewritten today can still hold
+    last week's bars, and then the TTL keeps trusting it for another 23 hours.
+
+    A fixed "≤3 calendar days old" window was also wrong: on Saturday it
+    accepted Thursday's bar, so Friday's session never loaded (5-Dec-2026:
+    1,365 stocks stuck on 3-Dec). Checking the last bar's date is not enough
+    either — a file written mid-session holds a partial bar for that day
+    (184 US stocks on 4-Dec). So a file is current only if it was written
+    after the last session's final data was published. If it still lacks
+    that session, the fetch already tried Yahoo and the bhavcopy — a holiday
+    or a suspended stock — so it is not refetched on every run.
+    """
     try:
-        last = df.index[-1]
-        last = last.date() if hasattr(last, 'date') else last
-        return (datetime.now().date() - last).days <= 3
+        _, cutoff = _last_session()
+        return cp is not None and os.path.getmtime(cp) >= cutoff
     except Exception:
         return False
+
+
+_BHAV_OHLCV = {}
+_BHAV_LOCK  = __import__('threading').Lock()
+
+
+def _bhav_ohlcv(d):
+    """{SYMBOL: (open, high, low, close, volume)} from the NSE bhavcopy for
+    date d (EQ/BE/BZ series), or {} if not published. Cached in memory and on
+    disk; fetched once per date even with many fetch threads."""
+    key = d.strftime('%Y%m%d')
+    with _BHAV_LOCK:
+        if key in _BHAV_OHLCV:
+            return _BHAV_OHLCV[key]
+        pkl = os.path.join(CACHE_DIR, f'bhav_ohlcv_{key}.pkl')
+        out = {}
+        try:
+            with open(pkl, 'rb') as f:
+                out = pickle.load(f)
+        except Exception:
+            import io, zipfile
+            hdrs = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.nseindia.com/'}
+            url  = (f"https://nsearchives.nseindia.com/content/cm/"
+                    f"BhavCopy_NSE_CM_0_0_0_{key}_F_0000.csv.zip")
+            try:
+                req = urllib.request.Request(url, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    z = zipfile.ZipFile(io.BytesIO(r.read()))
+                b = pd.read_csv(z.open(z.namelist()[0]))
+                b = b[b['SctySrs'].isin(['EQ', 'BE', 'BZ'])]
+                out = {s: (float(o), float(h), float(l), float(c), float(v))
+                       for s, o, h, l, c, v in zip(b['TckrSymb'], b['OpnPric'], b['HghPric'],
+                                                   b['LwPric'], b['ClsPric'], b['TtlTradgVol'])}
+                with open(pkl, 'wb') as f:
+                    pickle.dump(out, f)
+            except Exception:
+                out = {}
+        _BHAV_OHLCV[key] = out
+        return out
+
+
+BHAV_FILL_MAX_SESSIONS = 10
+
+
+def _fill_session_from_bhav(df, sym):
+    """Insert the official bars for recent sessions Yahoo hasn't got.
+
+    Yahoo sometimes publishes a day's row with a NaN close for a day or
+    more (RAYMONDREL, 4-Dec-2026), and dropna() then removes the whole
+    session; for some stocks it lags several sessions (34 stocks stuck on
+    14-Dec on 17-Dec-2026). The hole is not always at the end: during market
+    hours Yahoo adds today's live bar while yesterday's row is still NaN
+    (66 stocks on 21-Dec-2026 had 17-Dec then 21-Dec, no 18-Dec).
+
+    The NSE bhavcopy is the official record, so every weekday among the last
+    BHAV_FILL_MAX_SESSIONS up to the last completed session that the series
+    lacks is filled from it, each only if on the same price scale as the bar
+    before it. Days with no bhavcopy (holidays) or no row for the stock are
+    skipped.
+    """
+    try:
+        from datetime import timedelta as _td
+        sess, _ = _last_session()
+        days, d = [], sess
+        while len(days) < BHAV_FILL_MAX_SESSIONS:
+            if d.weekday() < 5:
+                days.append(d)
+            d -= _td(days=1)
+        have  = {(x.date() if hasattr(x, 'date') else x) for x in df.index}
+        first = min(have)
+        todo  = [d for d in reversed(days) if d not in have and d > first]
+        if not todo:
+            return df
+        tz    = df.index.tz
+        dates = pd.DatetimeIndex([pd.Timestamp(x.date() if hasattr(x, 'date') else x) for x in df.index])
+        close = df['Close'].squeeze()
+        rows, added = [], {}
+        for d in todo:
+            prev = [i for i, x in enumerate(dates) if x.date() < d]
+            ref  = float(close.iloc[prev[-1]]) if prev else None
+            back = [k for k in added if k < d]
+            if back:
+                ref = added[max(back)]
+            row = _bhav_ohlcv(d).get(sym.replace('.NS', ''))
+            if not row or ref is None or not _live_price_ok(row[3], ref):
+                continue
+            ts = pd.Timestamp(d)
+            if tz is not None:
+                ts = ts.tz_localize(tz)
+            rows.append(pd.DataFrame([row], columns=df.columns, index=[ts]))
+            added[d] = row[3]
+        if not rows:
+            return df
+        FETCH_STATS['bhav_filled'] = FETCH_STATS.get('bhav_filled', 0) + 1
+        return pd.concat([df] + rows).sort_index()
+    except Exception:
+        return df
+
+
+def _filled_and_saved(df, cp, sym):
+    """_fill_session_from_bhav, writing the file back only if bars were
+    added (so an unfilled file keeps its mtime and is retried next run)."""
+    filled = _fill_session_from_bhav(df, sym)
+    if len(filled) > len(df):
+        try:
+            with open(cp, 'wb') as f:
+                pickle.dump(filled, f)
+        except Exception:
+            pass
+    return filled
 
 
 def fetch_data(sym):
@@ -432,9 +566,9 @@ def fetch_data(sym):
             try:
                 with open(cp, 'rb') as f:
                     df = pickle.load(f)
-                if _bars_current(df):
+                if _bars_current(df, cp):
                     FETCH_STATS['cached'] += 1
-                    return _patch_today_bar(df, sym)
+                    return _patch_today_bar(_filled_and_saved(df, cp, sym), sym)
                 FETCH_STATS['stale_cache'] += 1   # fall through and refetch
             except Exception:
                 pass
@@ -451,6 +585,7 @@ def fetch_data(sym):
         if len(df) < 30:
             FETCH_STATS['empty'] += 1
             return _fallback_cache(cp, sym)
+        df = _fill_session_from_bhav(df, sym)
         # Never let a truncated response overwrite better data. Under rate
         # limiting Yahoo returns short series that still pass the len>=30 test;
         # writing those refreshes the file mtime, so the TTL then trusts stale
@@ -461,7 +596,7 @@ def fetch_data(sym):
                     old_df = pickle.load(f)
                 if len(old_df) and df.index[-1] < old_df.index[-1]:
                     FETCH_STATS['regressed'] += 1
-                    return _patch_today_bar(old_df, sym)
+                    return _patch_today_bar(_filled_and_saved(old_df, cp, sym), sym)
             except Exception:
                 pass
         with open(cp, 'wb') as f:
@@ -477,14 +612,56 @@ def fetch_data(sym):
 
 def _fallback_cache(cp, sym):
     """Use whatever is cached when a live fetch fails, rather than dropping
-    the stock entirely. Returning None silently removed it from every screen."""
+    the stock entirely. Returning None silently removed it from every screen.
+
+    Missing sessions are filled from the bhavcopy here too, and saved: under
+    a Yahoo rate limit this is the only path a stale file takes (33 stocks
+    stayed on 14-Dec on 17-Dec-2026). Saving only happens when bars were
+    added, so an unfilled file keeps its old mtime and is retried next run.
+    """
     if os.path.exists(cp):
         try:
             with open(cp, 'rb') as f:
-                return _patch_today_bar(pickle.load(f), sym)
+                df = pickle.load(f)
+            return _patch_today_bar(_filled_and_saved(df, cp, sym), sym)
         except Exception:
             pass
     return None
+
+
+def _fresh_live_prices(path, max_age_s=20 * 60):
+    """Live snapshot prices, or {} unless written in the last 20 minutes.
+
+    After the session the scan's closing prices are authoritative. The last
+    snapshot of the day can be stale for some stocks: on 27-Nov-2026 it
+    differed from the official close by >0.5% for 177 of 1,197 stocks.
+    """
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        from datetime import timezone as _tz
+        ts = datetime.fromisoformat(d['updated_at'])
+        if (datetime.now(_tz.utc) - ts).total_seconds() > max_age_s:
+            return {}
+        return d.get('prices', {})
+    except Exception:
+        return {}
+
+
+def _live_price_ok(live, ref, tol=0.25):
+    """Is an NSE live price on the same scale as the Yahoo-based price?
+
+    Around a bonus or split the two sources disagree for a day or more. Yahoo
+    can adjust history before the ex-date: TECHM's 1:1 bonus (ex 30-Nov-2026)
+    halved its bars while NSE still quoted the pre-bonus price, which showed
+    up as a +100% move. NSE circuit limits cap a real day at 20%, so a gap
+    beyond 25% is a scale mismatch, not a move.
+    """
+    try:
+        live, ref = float(live), float(ref)
+        return ref > 0 and live > 0 and abs(live / ref - 1) <= tol
+    except (TypeError, ValueError):
+        return False
 
 
 def _patch_today_bar(df, sym):
@@ -4673,14 +4850,13 @@ def run():
         _lp_path = os.path.join(os.path.dirname(BASE_DIR),
                                 'chart-pattern-viewer', 'live_prices.json')
         if os.path.exists(_lp_path):
-            with open(_lp_path) as _lpf:
-                _lp = json.load(_lpf).get('prices', {})
+            _lp = _fresh_live_prices(_lp_path)
             if _lp:
                 _patched = 0
                 for _scr in result.get('screens', {}).values():
                     for _s in _scr.get('stocks', []):
                         _t = _s.get('ticker', '')
-                        if _t in _lp:
+                        if _t in _lp and _live_price_ok(_lp[_t]['price'], _s.get('price')):
                             _s['price'] = _lp[_t]['price']
                             _patched += 1
                 if _patched:
@@ -4854,13 +5030,12 @@ def run():
                 _lp_path2 = os.path.join(os.path.dirname(BASE_DIR),
                                          'chart-pattern-viewer', 'live_prices.json')
                 if os.path.exists(_lp_path2):
-                    with open(_lp_path2) as _lpf2:
-                        _lp2 = json.load(_lpf2).get('prices', {})
+                    _lp2 = _fresh_live_prices(_lp_path2)
                     if _lp2:
                         for _scr2 in result.get('screens', {}).values():
                             for _s2 in _scr2.get('stocks', []):
                                 _t2 = _s2.get('ticker', '')
-                                if _t2 in _lp2:
+                                if _t2 in _lp2 and _live_price_ok(_lp2[_t2]['price'], _s2.get('price')):
                                     _s2['price'] = _lp2[_t2]['price']
                         _tmp3j = RESULTS_JSON + '.tmp'
                         _tmp3s = RESULTS_JS   + '.tmp'

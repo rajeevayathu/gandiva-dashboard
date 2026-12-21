@@ -128,28 +128,69 @@ def fetch_us_symbols():
 def cache_path(sym):
     return os.path.join(CACHE_DIR, sym.replace('-', '_').replace('.', '_') + '.pkl')
 
+def _last_session():
+    """(date, cutoff epoch) of the newest US session whose daily bar should
+    exist — the last weekday, counted from 18:00 ET once its data is out."""
+    import datetime as _dt
+    from zoneinfo import ZoneInfo
+    et  = ZoneInfo('America/New_York')
+    now = _dt.datetime.now(et)
+    d   = now.date() if now.hour >= 18 else now.date() - _dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= _dt.timedelta(days=1)
+    return d, _dt.datetime(d.year, d.month, d.day, 18, tzinfo=et).timestamp()
+
+
+def _bars_current(df, cp):
+    """The 23h TTL alone kept a file written mid-session "fresh" through the
+    next close: on 5-Dec-2026, 322 stocks were stuck on 3-Dec and 184 held a
+    partial 4-Dec bar (QCOM 164.90 vs final 161.97). A file is current only
+    if it was written after the last session's final data was out; that also
+    covers holidays, where no newer bar will ever come."""
+    try:
+        _, cutoff = _last_session()
+        return os.path.getmtime(cp) >= cutoff
+    except Exception:
+        return False
+
+
 def load_ticker(sym):
     cp = cache_path(sym)
     if os.path.exists(cp):
         if time.time() - os.path.getmtime(cp) < CACHE_TTL_SEC:
             try:
                 with open(cp, 'rb') as f:
-                    return pickle.load(f)
+                    df = pickle.load(f)
+                if _bars_current(df, cp):
+                    return df
             except Exception:
                 pass
+    for attempt in range(2):
+        try:
+            df = yf.download(sym, period='2y', interval='1d', progress=False,
+                             auto_adjust=True, timeout=15)
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            if df is not None and len(df) >= 30:
+                df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
+                if len(df) >= 30:
+                    with open(cp, 'wb') as f:
+                        pickle.dump(df, f)
+                    return df
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(5)   # usually a rate limit (YFRateLimitError) — one retry
+    return _fallback_cache(cp)
+
+
+def _fallback_cache(cp):
+    """Use whatever is cached when a fetch fails, rather than dropping the
+    stock from every screen (A and TECH vanished on 17-Dec-2026 after a rate
+    limit). The file's mtime is left alone, so the next run retries."""
     try:
-        df = yf.download(sym, period='2y', interval='1d', progress=False,
-                         auto_adjust=True, timeout=15)
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        if df is None or len(df) < 30:
-            return None
-        df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
-        if len(df) < 30:
-            return None
-        with open(cp, 'wb') as f:
-            pickle.dump(df, f)
-        return df
+        with open(cp, 'rb') as f:
+            return pickle.load(f)
     except Exception:
         return None
 
