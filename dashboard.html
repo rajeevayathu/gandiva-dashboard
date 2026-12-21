@@ -6258,21 +6258,19 @@ function loadChart(tvSymbol){
   container.style.display='flex';
   container.innerHTML='';
 
-  var ticker=tvSymbol.replace('NSE:','');
-  var tvUrl='https://in.tradingview.com/chart/?symbol='+encodeURIComponent(tvSymbol)
-            +'&interval=D&theme=dark&style=1&timezone=Asia%2FKolkata&withdateranges=1&range=12M';
-  var chartinkUrl='https://chartink.com/stocks/'+ticker.toLowerCase()+'.html';
-  var screenerUrl='https://www.screener.in/company/'+ticker+'/consolidated/';
-  var mcUrl='https://www.moneycontrol.com/india/stockpricequote/'+ticker;
+  var ticker=tvSymbol.replace(/^[A-Z]+:/,'');
+  var wsMarket=/^NSE:|^BSE:/.test(tvSymbol) ? 'in' : 'us';
 
-  // ── Link buttons ──────────────────────────────────────────────────────────
+  // ── Open in Workspace (the dashboard's own chart / drawing / option-chain tab) ──
   var btnBar=document.createElement('div');
   btnBar.style.cssText='display:flex;gap:7px;padding:9px 12px;flex-shrink:0;border-bottom:1px solid var(--border);flex-wrap:wrap';
   btnBar.innerHTML=
-    '<a href="'+tvUrl+'" target="_blank" style="display:inline-flex;align-items:center;gap:5px;padding:6px 13px;background:rgba(91,143,199,.15);border:1px solid rgba(91,143,199,.3);color:#79c0ff;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none">&#8599; TradingView</a>'+
-    '<a href="'+chartinkUrl+'" target="_blank" style="display:inline-flex;align-items:center;gap:5px;padding:6px 13px;background:rgba(188,140,255,.15);border:1px solid rgba(188,140,255,.3);color:#7BA9DB;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none">&#8599; Chartink</a>'+
-    '<a href="'+screenerUrl+'" target="_blank" style="display:inline-flex;align-items:center;gap:5px;padding:6px 13px;background:rgba(63,166,122,.1);border:1px solid rgba(63,166,122,.25);color:#56C494;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none">&#8599; Screener.in</a>'+
-    '<a href="'+mcUrl+'" target="_blank" style="display:inline-flex;align-items:center;gap:5px;padding:6px 13px;background:rgba(210,153,34,.1);border:1px solid rgba(210,153,34,.25);color:#D9A448;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none">&#8599; Moneycontrol</a>';
+    '<button type="button" id="cp-open-ws" style="display:inline-flex;align-items:center;gap:6px;padding:7px 15px;background:rgba(184,150,62,.16);border:1px solid #9A7B28;color:#DCBB6E;border-radius:6px;font:inherit;font-size:12px;font-weight:600;cursor:pointer">&#8599; Open in Workspace</button>';
+  btnBar.querySelector('#cp-open-ws').onclick=function(){
+    // inside the portal: switch to the Workspace tab; on its own: open it in a new tab
+    if(window.parent!==window && window.parent.openWorkspace) window.parent.openWorkspace(wsMarket, ticker);
+    else window.open('../chart-pattern-viewer/workspace.html#'+wsMarket+':'+encodeURIComponent(ticker),'_blank');
+  };
   container.appendChild(btnBar);
 
   // ── TradingView advanced chart embed (iframe-based) ───────────────────────
