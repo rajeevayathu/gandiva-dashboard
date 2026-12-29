@@ -7,7 +7,7 @@ Sequence:
 
 Logs written to: logs/daily_run.log
 """
-import subprocess, sys, os, datetime
+import subprocess, sys, os, datetime, json, time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR  = os.path.join(BASE_DIR, 'logs')
@@ -56,8 +56,37 @@ if __name__ == '__main__':
     log('=' * 50)
     log('Gandiva daily run starting')
 
-    ok = run_step('Scanner', os.path.join(BASE_DIR, 'scanner.py'))
-    if ok:
+    # The price updater (chart-pattern-viewer/price_updater.py) now refreshes
+    # and verifies each market after its close. Wait for any refresh it is
+    # running, and skip the scan if today's India session already verified.
+    running = os.path.join(VIEWER_DIR, '.refresh_running')
+    for _ in range(240):                                   # up to 2 h
+        try:
+            pid = json.load(open(running))['pid']
+            os.kill(pid, 0)                                # still alive?
+        except Exception:
+            break
+        if _ == 0:
+            log('Waiting for the price updater\'s refresh to finish')
+        time.sleep(30)
+    verified = False
+    try:
+        sys.path.insert(0, VIEWER_DIR)
+        from verify_refresh import last_session
+        st = json.load(open(os.path.join(VIEWER_DIR, 'refresh_status.json'))).get('India', {})
+        verified = st.get('verified') and st.get('session') == last_session('india')[0].isoformat()
+    except Exception:
+        pass
+
+    if verified:
+        log('India session already refreshed and verified by the price updater — skipping scan')
+        ok = True
+    else:
+        # hold the same lock so the updater does not start a scan meanwhile
+        with open(running, 'w') as f:
+            json.dump({'market': 'nightly', 'pid': os.getpid(), 'started': time.time()}, f)
+        ok = run_step('Scanner', os.path.join(BASE_DIR, 'scanner.py'))
+    if ok and not verified:
         # Rebuild the chart viewer's data from the scan we just produced.
         # Without this the nightly run updates results.json but leaves
         # india_data.json / us_data.json untouched, so the viewer drifts
@@ -66,6 +95,12 @@ if __name__ == '__main__':
         run_step('Charts', os.path.join(VIEWER_DIR, 'generate_charts.py'),
                  args=['--market', 'both', '--daily'], cwd=VIEWER_DIR,
                  timeout=3600)
+    if not verified:
+        try:
+            os.remove(running)
+        except OSError:
+            pass
+    if ok:
         run_step('Morning Brief', os.path.join(BASE_DIR, 'morning_brief.py'))
     else:
         log('Scanner failed — skipping charts and brief')

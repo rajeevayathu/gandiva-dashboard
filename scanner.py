@@ -640,7 +640,7 @@ def _fresh_live_prices(path, max_age_s=20 * 60):
         with open(path) as f:
             d = json.load(f)
         from datetime import timezone as _tz
-        ts = datetime.fromisoformat(d['updated_at'])
+        ts = datetime.fromisoformat(re.sub(r'([+-]\d\d)(\d\d)$', r'\1:\2', d['updated_at']))  # '+0530' needs Python 3.11
         if (datetime.now(_tz.utc) - ts).total_seconds() > max_age_s:
             return {}
         return d.get('prices', {})

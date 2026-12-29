@@ -146,12 +146,105 @@ def _bars_current(df, cp):
     next close: on 5-Dec-2026, 322 stocks were stuck on 3-Dec and 184 held a
     partial 4-Dec bar (QCOM 164.90 vs final 161.97). A file is current only
     if it was written after the last session's final data was out; that also
-    covers holidays, where no newer bar will ever come."""
+    covers holidays, where no newer bar will ever come.
+
+    Except when the market did trade that day: then a file written after the
+    close without the day's bar caught Yahoo before it published that stock's
+    close (PG, ROST on 28-Dec-2026) and is fetched again."""
     try:
-        _, cutoff = _last_session()
-        return os.path.getmtime(cp) >= cutoff
+        sess, cutoff = _last_session()
+        if os.path.getmtime(cp) < cutoff:
+            return False
+        last = df.index[-1]
+        if (last.date() if hasattr(last, 'date') else last) < sess and _session_traded():
+            return False
+        return True
     except Exception:
         return False
+
+
+def _yahoo_hourly(sym):
+    """The last 5 days of 60-minute bars in New York time, straight from
+    Yahoo's chart endpoint. It needs no session cookie, so it still works
+    while yfinance is being rate-limited."""
+    for host in ('query1', 'query2'):
+        try:
+            req = urllib.request.Request(
+                f'https://{host}.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}?interval=60m&range=5d',
+                headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                res = json.load(r)['chart']['result'][0]
+            q = res['indicators']['quote'][0]
+            h = pd.DataFrame({'Open': q['open'], 'High': q['high'], 'Low': q['low'], 'Close': q['close'],
+                              'Volume': q['volume']},
+                             index=pd.to_datetime(res['timestamp'], unit='s', utc=True))
+            h.index = h.index.tz_convert('America/New_York')
+            return h
+        except Exception:
+            continue
+    h = yf.download(sym, period='5d', interval='60m', progress=False, auto_adjust=True,
+                    prepost=False, timeout=15)
+    if isinstance(h.columns, pd.MultiIndex):
+        h.columns = h.columns.get_level_values(0)
+    if h.index.tz is not None:
+        h.index = h.index.tz_convert('America/New_York')
+    return h
+
+
+_SESSION_TRADED = None
+
+
+def _session_traded():
+    """Did the last weekday session trade? One SPY hourly request per run,
+    so a market holiday doesn't send every stock to the intraday fill."""
+    global _SESSION_TRADED
+    if _SESSION_TRADED is None:
+        try:
+            sess, _ = _last_session()
+            h = _yahoo_hourly('SPY').dropna(subset=['Close'])
+            _SESSION_TRADED = any(d == sess for d in h.index.date)
+        except Exception:
+            _SESSION_TRADED = False
+    return _SESSION_TRADED
+
+
+def _fill_session_intraday(df, sym):
+    """Yahoo sometimes publishes the last session's daily row with a blank
+    close, and dropna() removes it (105 stocks incl. META, PLTR on
+    23-Dec-2026). Build that one bar from the day's 60-minute bars. The next
+    day's refetch replaces it with Yahoo's real daily row."""
+    try:
+        sess, _ = _last_session()
+        last = df.index[-1]
+        if (last.date() if hasattr(last, 'date') else last) >= sess or not _session_traded():
+            return df
+        h = _yahoo_hourly(sym)
+        if h is None or not len(h):
+            return df
+        day = h[[d == sess for d in h.index.date]].dropna(subset=['Close'])
+        if not len(day):
+            return df
+        row = [float(day['Open'].iloc[0]), float(day['High'].max()), float(day['Low'].min()),
+               float(day['Close'].iloc[-1]), float(day['Volume'].sum())]
+        if abs(row[3] / float(df['Close'].iloc[-1]) - 1) > 0.5:      # different price scale
+            return df
+        ts = pd.Timestamp(sess)
+        if df.index.tz is not None:
+            ts = ts.tz_localize(df.index.tz)
+        return pd.concat([df, pd.DataFrame([row], columns=['Open', 'High', 'Low', 'Close', 'Volume'], index=[ts])])
+    except Exception:
+        return df
+
+
+def _filled_and_saved(df, cp, sym):
+    filled = _fill_session_intraday(df, sym)
+    if len(filled) > len(df):
+        try:
+            with open(cp, 'wb') as f:
+                pickle.dump(filled, f)
+        except Exception:
+            pass
+    return filled
 
 
 def load_ticker(sym):
@@ -162,7 +255,7 @@ def load_ticker(sym):
                 with open(cp, 'rb') as f:
                     df = pickle.load(f)
                 if _bars_current(df, cp):
-                    return df
+                    return _filled_and_saved(df, cp, sym)
             except Exception:
                 pass
     for attempt in range(2):
@@ -174,6 +267,7 @@ def load_ticker(sym):
             if df is not None and len(df) >= 30:
                 df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
                 if len(df) >= 30:
+                    df = _fill_session_intraday(df, sym)
                     with open(cp, 'wb') as f:
                         pickle.dump(df, f)
                     return df
@@ -181,7 +275,8 @@ def load_ticker(sym):
             pass
         if attempt == 0:
             time.sleep(5)   # usually a rate limit (YFRateLimitError) — one retry
-    return _fallback_cache(cp)
+    df = _fallback_cache(cp)
+    return _filled_and_saved(df, cp, sym) if df is not None else None
 
 
 def _fallback_cache(cp):
